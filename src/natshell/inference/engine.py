@@ -79,7 +79,7 @@ class StreamingEngine(Protocol):
     (the engine runs its normal parse pipeline over the *buffered* content,
     never over pieced-together deltas).  Callers feature-detect streaming
     support with ``isinstance(engine, StreamingEngine)``; engines that do
-    not support it (e.g. a bare RemoteEngine) are not conforming.
+    not support it (e.g. a minimal custom engine) are not conforming.
     """
 
     async def chat_completion(

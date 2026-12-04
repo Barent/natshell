@@ -1,24 +1,33 @@
-"""Remote inference backend — connects to any OpenAI-compatible API (Ollama, vLLM, etc.)."""
+"""Remote inference backend — OpenAI-compatible APIs (Ollama, vLLM, OpenRouter, etc.)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import random
 import re
 import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
-from natshell.inference.engine import CompletionResult, EngineInfo, ToolCall
+from natshell.inference.engine import CompletionResult, EngineInfo, StreamChunk, ToolCall
 
 logger = logging.getLogger(__name__)
 
 # Retry config for transient failures
 _MAX_RETRIES = 2
+_MAX_429_RETRIES = 4
 _RETRY_BACKOFF = 1.0  # seconds; doubles each retry
+_MAX_RETRY_AFTER = 60.0  # cap Retry-After header waits
+
+# HTTP status codes that merit automatic backoff + retry
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504, 529})
 
 # Known error strings that indicate the prompt exceeded the model's context window.
 # Covers Ollama, OpenAI, vLLM, and other OpenAI-compatible servers.
@@ -69,6 +78,77 @@ def _extract_error_body(body: str) -> str:
     return body[:500]
 
 
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (delta-seconds or HTTP-date).
+
+    Returns a non-negative delay in seconds clamped to ``_MAX_RETRY_AFTER``,
+    or ``None`` if the header is missing or unparseable.
+    """
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+        if secs != secs:  # NaN
+            return None
+        return max(0.0, min(secs, _MAX_RETRY_AFTER))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, min(delta, _MAX_RETRY_AFTER))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _compute_retry_delay(attempt: int, retry_after: float | None = None) -> float:
+    """Return the sleep duration before retry *attempt* (0-based)."""
+    if retry_after is not None:
+        return max(0.0, min(retry_after, _MAX_RETRY_AFTER))
+    base = _RETRY_BACKOFF * (2 ** attempt)
+    jitter = random.uniform(0.0, 0.25 * base)
+    return min(base + jitter, _MAX_RETRY_AFTER)
+
+
+def _classify_http_status_error(
+    exc: httpx.HTTPStatusError,
+) -> tuple[bool, int, float | None, Exception]:
+    """Translate an ``HTTPStatusError`` into ``(retryable, status, retry_after, err)``."""
+    status = exc.response.status_code
+    raw_body = exc.response.text if exc.response else ""
+    body = _extract_error_body(raw_body)
+
+    if status in (400, 413):
+        body_lower = body.lower()
+        if any(pat in body_lower for pat in _CONTEXT_OVERFLOW_PATTERNS):
+            err = ContextOverflowError(
+                f"Prompt exceeds model context window (HTTP {status}): {body}"
+            )
+            err.__cause__ = exc
+            return False, status, None, err
+
+    if status in (401, 403):
+        err = AuthenticationError(
+            f"API key is missing or incorrect (HTTP {status}). "
+            "Check your NATSHELL_API_KEY environment variable "
+            "or api_key in ~/.config/natshell/config.toml"
+        )
+        err.__cause__ = exc
+        return False, status, None, err
+
+    err = ConnectionError(f"Remote API error {status}: {body}")
+    err.__cause__ = exc
+    if status in _RETRYABLE_STATUS_CODES:
+        retry_after = _parse_retry_after(exc.response.headers.get("retry-after"))
+        return True, status, retry_after, err
+    return False, status, None, err
+
+
 class RemoteEngine:
     """LLM inference via a remote OpenAI-compatible API."""
 
@@ -94,21 +174,24 @@ class RemoteEngine:
                     base_url,
                 )
 
-    async def chat_completion(
+    def _build_request(
         self,
         messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        temperature: float = 0.3,
-        max_tokens: int = 2048,
-    ) -> CompletionResult:
-        """Send a chat completion request to the remote API."""
+        tools: list[dict[str, Any]] | None,
+        temperature: float,
+        max_tokens: int,
+        *,
+        stream: bool,
+    ) -> tuple[str, dict[str, Any], dict[str, str], httpx.Timeout]:
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": False,
+            "stream": stream,
         }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -117,19 +200,34 @@ class RemoteEngine:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        # Scale read timeout for large generations: assume ≥10 tok/s + 60s overhead.
+        # Scale read timeout for large generations: assume >=10 tok/s + 60s overhead.
         # Pool timeout must match — the server may be busy processing before it
         # starts sending the response.
         read_timeout = max(300.0, max_tokens / 10.0 + 60.0)
         req_timeout = httpx.Timeout(
             connect=30.0, read=read_timeout, write=30.0, pool=read_timeout,
         )
-
         url = f"{self.base_url}/chat/completions"
+        return url, payload, headers, req_timeout
 
-        # Retry on transient connection failures with exponential backoff
-        last_exc: Exception | None = None
-        for attempt in range(_MAX_RETRIES + 1):
+    async def chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.3,
+        max_tokens: int = 2048,
+    ) -> CompletionResult:
+        """Send a chat completion request to the remote API."""
+        url, payload, headers, req_timeout = self._build_request(
+            messages, tools, temperature, max_tokens, stream=False,
+        )
+
+        # Retry on transient connection failures, 5xx, and 429 rate limits.
+        attempt = 0
+        rate_limit_retries = 0
+        while True:
+            retry_after: float | None = None
+            is_rate_limit = False
             try:
                 response = await self.client.post(
                     url, json=payload, headers=headers, timeout=req_timeout,
@@ -137,7 +235,7 @@ class RemoteEngine:
                 response.raise_for_status()
                 break  # success
             except httpx.ConnectError as e:
-                last_exc = ConnectionError(
+                last_exc: Exception = ConnectionError(
                     f"Cannot connect to {self.base_url} — is the server running?"
                 )
                 last_exc.__cause__ = e
@@ -153,46 +251,222 @@ class RemoteEngine:
                 )
                 last_exc.__cause__ = e
             except httpx.HTTPStatusError as e:
-                status = e.response.status_code
-                raw_body = e.response.text if e.response else ""
-                body = _extract_error_body(raw_body)
-                # Detect context window overflow (400/413 with known patterns)
-                if status in (400, 413):
-                    body_lower = body.lower()
-                    if any(pat in body_lower for pat in _CONTEXT_OVERFLOW_PATTERNS):
-                        raise ContextOverflowError(
-                            f"Prompt exceeds model context window (HTTP {status}): {body}"
-                        ) from e
-                # Authentication errors — don't retry, don't fall back
-                if status in (401, 403):
-                    raise AuthenticationError(
-                        f"API key is missing or incorrect (HTTP {status}). "
-                        "Check your NATSHELL_API_KEY environment variable "
-                        "or api_key in ~/.config/natshell/config.toml"
-                    ) from e
-                # Only retry on transient server errors (502/503/504)
-                if status not in (502, 503, 504):
-                    raise ConnectionError(
-                        f"Remote API error {status}: {body}"
-                    ) from e
-                last_exc = ConnectionError(
-                    f"Remote API error {status}: {body}"
-                )
-                last_exc.__cause__ = e
+                retryable, status, retry_after, translated = _classify_http_status_error(e)
+                if not retryable:
+                    raise translated from e
+                last_exc = translated
+                is_rate_limit = status == 429
 
-            # If we have retries left, back off and retry
-            if attempt < _MAX_RETRIES:
-                delay = _RETRY_BACKOFF * (2 ** attempt)
+            if is_rate_limit:
+                if rate_limit_retries >= _MAX_429_RETRIES:
+                    raise last_exc
+                delay = _compute_retry_delay(rate_limit_retries, retry_after=retry_after)
+                rate_limit_retries += 1
                 logger.warning(
-                    "Remote request failed (attempt %d/%d): %s — retrying in %.1fs",
-                    attempt + 1, _MAX_RETRIES + 1, last_exc, delay,
+                    "Remote rate limit (429, retry %d/%d): %s — retrying in %.1fs",
+                    rate_limit_retries, _MAX_429_RETRIES, last_exc, delay,
                 )
                 await asyncio.sleep(delay)
             else:
-                raise last_exc  # type: ignore[misc]
+                if attempt >= _MAX_RETRIES:
+                    raise last_exc
+                delay = _compute_retry_delay(attempt, retry_after=retry_after)
+                attempt += 1
+                logger.warning(
+                    "Remote request failed (attempt %d/%d): %s — retrying in %.1fs",
+                    attempt, _MAX_RETRIES + 1, last_exc, delay,
+                )
+                await asyncio.sleep(delay)
 
         data = response.json()
         return self._parse_response(data)
+
+    async def stream_completion(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.3,
+        max_tokens: int = 2048,
+    ) -> AsyncIterator[StreamChunk | CompletionResult]:
+        """Stream SSE text deltas, then yield the parsed :class:`CompletionResult`.
+
+        Conforms to :class:`natshell.inference.engine.StreamingEngine`.
+        Retries transient connection / HTTP errors (including ``429`` with
+        ``Retry-After``) before the first delta is emitted; once streaming has
+        begun, SSE comments (e.g. OpenRouter keep-alives) are ignored and
+        fragmented tool-call argument deltas are reassembled by index before
+        running the standard :meth:`_parse_response` pipeline.
+        """
+        url, payload, headers, req_timeout = self._build_request(
+            messages, tools, temperature, max_tokens, stream=True,
+        )
+
+        attempt = 0
+        rate_limit_retries = 0
+        while True:
+            retry_after: float | None = None
+            is_rate_limit = False
+            emitted_any = False
+            content_parts: list[str] = []
+            tool_call_accum: dict[int, dict[str, Any]] = {}
+            finish_reason = "stop"
+            usage: dict[str, Any] = {}
+
+            try:
+                async with self.client.stream(
+                    "POST", url, json=payload, headers=headers, timeout=req_timeout,
+                ) as response:
+                    if response.status_code >= 400:
+                        await response.aread()
+                        response.raise_for_status()
+
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        # Skip blank lines and SSE keep-alive comments (e.g. OpenRouter)
+                        if not line or line.startswith(":"):
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str:
+                            continue
+                        if data_str == "[DONE]":
+                            break
+
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            logger.debug("Ignoring malformed SSE JSON chunk: %s", data_str[:200])
+                            continue
+
+                        if not isinstance(chunk, dict):
+                            continue
+
+                        # Some gateways (e.g. OpenRouter) emit an inline JSON error payload
+                        # over an HTTP 200 SSE stream.
+                        if "error" in chunk and not chunk.get("choices"):
+                            raise ConnectionError(
+                                f"Remote API stream error: {_extract_error_body(data_str)}"
+                            )
+
+                        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+                            usage = chunk["usage"]
+
+                        choices = chunk.get("choices") or []
+                        if not choices or not isinstance(choices[0], dict):
+                            continue
+                        choice = choices[0]
+
+                        fr = choice.get("finish_reason")
+                        if fr:
+                            finish_reason = fr
+
+                        delta = choice.get("delta")
+                        if not isinstance(delta, dict):
+                            continue
+
+                        text = delta.get("content")
+                        if isinstance(text, str) and text:
+                            content_parts.append(text)
+                            emitted_any = True
+                            yield StreamChunk(text=text)
+
+                        for tc_delta in delta.get("tool_calls") or []:
+                            if not isinstance(tc_delta, dict):
+                                continue
+                            idx = tc_delta.get("index", 0)
+                            if not isinstance(idx, int):
+                                idx = 0
+                            slot = tool_call_accum.setdefault(
+                                idx, {"id": "", "name": "", "arguments": []}
+                            )
+                            if tc_delta.get("id"):
+                                slot["id"] = tc_delta["id"]
+                            func = tc_delta.get("function")
+                            if isinstance(func, dict):
+                                if func.get("name"):
+                                    slot["name"] += func["name"]
+                                if func.get("arguments") is not None:
+                                    slot["arguments"].append(str(func["arguments"]))
+
+                # Stream completed cleanly — emit canonical terminal CompletionResult.
+                assembled_tool_calls = [
+                    {
+                        "id": tc["id"] or str(uuid.uuid4())[:8],
+                        "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": "".join(tc["arguments"]),
+                        },
+                    }
+                    for _, tc in sorted(tool_call_accum.items())
+                ]
+                message_obj: dict[str, Any] = {
+                    "content": "".join(content_parts) or None,
+                }
+                if assembled_tool_calls:
+                    message_obj["tool_calls"] = assembled_tool_calls
+
+                yield self._parse_response(
+                    {
+                        "choices": [
+                            {
+                                "message": message_obj,
+                                "finish_reason": finish_reason,
+                            }
+                        ],
+                        "usage": usage,
+                    }
+                )
+                return
+
+            except httpx.ConnectError as e:
+                last_exc: Exception = ConnectionError(
+                    f"Cannot connect to {self.base_url} — is the server running?"
+                )
+                last_exc.__cause__ = e
+            except httpx.ConnectTimeout as e:
+                last_exc = ConnectionError(
+                    f"Connection to {self.base_url} timed out."
+                )
+                last_exc.__cause__ = e
+            except (httpx.ReadTimeout, httpx.PoolTimeout) as e:
+                last_exc = ConnectionError(
+                    f"Request to {self.base_url} timed out waiting for response "
+                    f"({type(e).__name__})."
+                )
+                last_exc.__cause__ = e
+            except httpx.HTTPStatusError as e:
+                retryable, status, retry_after, translated = _classify_http_status_error(e)
+                if not retryable:
+                    raise translated from e
+                last_exc = translated
+                is_rate_limit = status == 429
+
+            # Never retry after partial chunks were already yielded to the caller.
+            if emitted_any:
+                raise last_exc
+
+            if is_rate_limit:
+                if rate_limit_retries >= _MAX_429_RETRIES:
+                    raise last_exc
+                delay = _compute_retry_delay(rate_limit_retries, retry_after=retry_after)
+                rate_limit_retries += 1
+                logger.warning(
+                    "Remote stream rate limit (429, retry %d/%d): %s — retrying in %.1fs",
+                    rate_limit_retries, _MAX_429_RETRIES, last_exc, delay,
+                )
+                await asyncio.sleep(delay)
+            else:
+                if attempt >= _MAX_RETRIES:
+                    raise last_exc
+                delay = _compute_retry_delay(attempt, retry_after=retry_after)
+                attempt += 1
+                logger.warning(
+                    "Remote stream failed (attempt %d/%d): %s — retrying in %.1fs",
+                    attempt, _MAX_RETRIES + 1, last_exc, delay,
+                )
+                await asyncio.sleep(delay)
 
     def _parse_response(self, data: dict) -> CompletionResult:
         """Parse OpenAI-format response."""
@@ -220,14 +494,21 @@ class RemoteEngine:
                         tc.get("id", "?"), func.get("arguments", ""),
                     )
                     continue
-                try:
-                    args = json.loads(func.get("arguments", "{}"))
-                except json.JSONDecodeError:
-                    logger.warning(
-                        "Invalid JSON in tool call arguments for %s: %s",
-                        name, func.get("arguments", ""),
-                    )
+                raw_args = func.get("arguments", "{}")
+                if isinstance(raw_args, dict):
+                    args = raw_args
+                elif not raw_args:
                     args = {}
+                else:
+                    try:
+                        parsed = json.loads(raw_args)
+                        args = parsed if isinstance(parsed, dict) else {}
+                    except json.JSONDecodeError:
+                        logger.warning(
+                            "Invalid JSON in tool call arguments for %s: %s",
+                            name, raw_args,
+                        )
+                        args = {}
 
                 tool_calls.append(
                     ToolCall(
@@ -243,7 +524,7 @@ class RemoteEngine:
                 len(tool_calls), [tc.name for tc in tool_calls],
             )
 
-        # Strip <think> tags from content (Qwen3 models produce these)
+        # Strip <think> tags from content (Qwen3/3.5/3.8 and reasoning models)
         if content:
             original = content
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip() or None
