@@ -87,6 +87,12 @@ def main() -> None:
         "Response text goes to stdout (pipeable), diagnostics to stderr.",
     )
     parser.add_argument(
+        "--stats-file",
+        metavar="PATH",
+        help="Write structured JSON run metrics (steps, tokens, timing, exit code) "
+        "to PATH when running with --headless or --plan.",
+    )
+    parser.add_argument(
         "--danger-fast",
         action="store_true",
         help="Skip all confirmation dialogs. BLOCKED commands are still blocked. "
@@ -521,7 +527,12 @@ def main() -> None:
             from natshell.headless import run_headless_plan
 
             exit_code = asyncio.run(
-                run_headless_plan(agent, args.plan, auto_approve=danger_fast_effective)
+                run_headless_plan(
+                    agent,
+                    args.plan,
+                    auto_approve=danger_fast_effective,
+                    stats_file=args.stats_file,
+                )
             )
             sys.exit(exit_code)
 
@@ -543,7 +554,12 @@ def main() -> None:
             from natshell.headless import run_headless
 
             exit_code = asyncio.run(
-                run_headless(agent, args.headless, auto_approve=danger_fast_effective)
+                run_headless(
+                    agent,
+                    args.headless,
+                    auto_approve=danger_fast_effective,
+                    stats_file=args.stats_file,
+                )
             )
             sys.exit(exit_code)
 
