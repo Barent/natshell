@@ -9,6 +9,7 @@ RESPONSE text goes to stdout (pipeable), everything else to stderr.
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -97,10 +98,35 @@ async def consume_events(
     return had_error
 
 
+def _engine_metadata(agent: AgentLoop) -> dict[str, Any]:
+    """Safely extract serializable engine metadata for stats output."""
+    try:
+        info = agent.engine.engine_info()
+    except Exception:
+        return {}
+    meta: dict[str, Any] = {}
+    for attr in ("engine_type", "model_name", "base_url", "n_ctx"):
+        val = getattr(info, attr, None)
+        if isinstance(val, (str, int, float, bool)):
+            meta[attr] = val
+    return meta
+
+
+def _write_stats_file(stats_file: str | Path, payload: dict[str, Any]) -> None:
+    """Write structured run statistics to *stats_file* as JSON."""
+    path = Path(stats_file)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError as e:
+        _err(f"[warning] Failed to write stats file {path}: {e}")
+
+
 async def run_headless(
     agent: AgentLoop,
     prompt: str,
     auto_approve: bool = False,
+    stats_file: str | Path | None = None,
 ) -> int:
     """Run a single prompt through the agent, printing results to stdout/stderr.
 
@@ -109,28 +135,62 @@ async def run_headless(
         prompt: The user's natural language request.
         auto_approve: If True, auto-approve all confirmation prompts.
                       If False, auto-decline (safer default).
+        stats_file: Optional path to write structured JSON run metrics.
 
     Returns:
         Exit code (0 = success, 1 = error).
     """
+    t0 = time.monotonic()
+    captured_stats: dict[str, Any] = {}
+    tool_calls = 0
+    response_chars = 0
+
+    def _on_response(data: str) -> None:
+        nonlocal response_chars
+        response_chars += len(data)
+        print(data, flush=True)
+
+    def _on_executing(event: Any) -> None:
+        nonlocal tool_calls
+        tool_calls += 1
+        _err(f"[executing] {event.tool_call.name}")
+
+    def _on_stats(metrics: dict[str, Any]) -> None:
+        captured_stats.update(metrics)
 
     had_error = await consume_events(
         agent.handle_user_message(
             prompt,
             confirm_callback=make_confirm_callback(auto_approve),
         ),
-        on_response=lambda data: print(data, flush=True),
+        on_response=_on_response,
+        on_executing=_on_executing,
+        on_stats=_on_stats,
     )
 
-    if had_error:
-        return 1
-    return 0
+    exit_code = 1 if had_error else 0
+    if stats_file is not None:
+        _write_stats_file(
+            stats_file,
+            {
+                "mode": "headless",
+                "exit_code": exit_code,
+                "had_error": had_error,
+                "wall_ms": int((time.monotonic() - t0) * 1000),
+                "tool_calls": tool_calls,
+                "response_chars": response_chars,
+                "engine": _engine_metadata(agent),
+                "stats": captured_stats,
+            },
+        )
+    return exit_code
 
 
 async def run_headless_plan(
     agent: AgentLoop,
     description: str,
     auto_approve: bool = False,
+    stats_file: str | Path | None = None,
 ) -> int:
     """Generate a PLAN.md from a natural language description.
 
@@ -142,6 +202,18 @@ async def run_headless_plan(
     from natshell.agent.plan import parse_plan_file
     from natshell.agent.plan_executor import _build_plan_prompt, _shallow_tree
     from natshell.tools.registry import PLAN_SAFE_TOOLS
+
+    t0 = time.monotonic()
+    captured_stats: dict[str, Any] = {}
+    tool_calls = 0
+
+    def _on_executing(event: Any) -> None:
+        nonlocal tool_calls
+        tool_calls += 1
+        _err(f"[executing] {event.tool_call.name}")
+
+    def _on_stats(metrics: dict[str, Any]) -> None:
+        captured_stats.update(metrics)
 
     agent.clear_history()
     tree = _shallow_tree(Path.cwd())
@@ -161,28 +233,58 @@ async def run_headless_plan(
                 skip_intent_detection=True,
             ),
             on_response=lambda data: _err(f"[response] {data}"),
+            on_executing=_on_executing,
+            on_stats=_on_stats,
         )
     except Exception as e:
         _err(f"[error] Plan generation failed: {e}")
+        if stats_file is not None:
+            _write_stats_file(
+                stats_file,
+                {
+                    "mode": "plan",
+                    "exit_code": 1,
+                    "had_error": True,
+                    "wall_ms": int((time.monotonic() - t0) * 1000),
+                    "tool_calls": tool_calls,
+                    "engine": _engine_metadata(agent),
+                    "stats": captured_stats,
+                },
+            )
         return 1
 
     if had_error:
-        return 1
+        exit_code = 1
+    else:
+        # Check if PLAN.md was created
+        plan_path = Path.cwd() / "PLAN.md"
+        if plan_path.exists():
+            try:
+                plan = parse_plan_file(str(plan_path))
+                print(f"Plan written: {plan.title} ({len(plan.steps)} steps)", flush=True)
+                for step in plan.steps:
+                    print(f"  {step.number}. {step.title}", flush=True)
+            except (ValueError, FileNotFoundError):
+                print(f"Plan written to {plan_path}", flush=True)
+            exit_code = 0
+        else:
+            _err("[error] PLAN.md was not created")
+            exit_code = 1
 
-    # Check if PLAN.md was created
-    plan_path = Path.cwd() / "PLAN.md"
-    if plan_path.exists():
-        try:
-            plan = parse_plan_file(str(plan_path))
-            print(f"Plan written: {plan.title} ({len(plan.steps)} steps)", flush=True)
-            for step in plan.steps:
-                print(f"  {step.number}. {step.title}", flush=True)
-        except (ValueError, FileNotFoundError):
-            print(f"Plan written to {plan_path}", flush=True)
-        return 0
-
-    _err("[error] PLAN.md was not created")
-    return 1
+    if stats_file is not None:
+        _write_stats_file(
+            stats_file,
+            {
+                "mode": "plan",
+                "exit_code": exit_code,
+                "had_error": exit_code != 0,
+                "wall_ms": int((time.monotonic() - t0) * 1000),
+                "tool_calls": tool_calls,
+                "engine": _engine_metadata(agent),
+                "stats": captured_stats,
+            },
+        )
+    return exit_code
 
 
 async def run_headless_exeplan(

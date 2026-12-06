@@ -257,12 +257,23 @@ class TestProtocolConformance:
             "LocalEngine must satisfy the StreamingEngine protocol"
         )
 
-    def test_remote_engine_is_not_a_streaming_engine(self):
+    def test_remote_engine_is_a_streaming_engine(self):
         from natshell.inference.remote import RemoteEngine
+
         engine = RemoteEngine(base_url="http://127.0.0.1:1", model="m")
-        assert not hasattr(engine, "stream_completion"), (
-            "RemoteEngine does not implement stream_completion yet (R2-1 follow-up); "
-            "callers must feature-detect via hasattr"
+        assert isinstance(engine, StreamingEngine), (
+            "RemoteEngine must satisfy the StreamingEngine protocol"
         )
-        # it still conforms to the base InferenceEngine
+        assert hasattr(engine, "chat_completion")
+
+    def test_minimal_engine_without_stream_completion_is_not_streaming(self):
+        class _BlockingOnlyEngine:
+            async def chat_completion(self, messages, tools=None, temperature=0.3, max_tokens=2048):
+                raise NotImplementedError
+
+            def engine_info(self):
+                raise NotImplementedError
+
+        engine = _BlockingOnlyEngine()
+        assert not isinstance(engine, StreamingEngine)
         assert hasattr(engine, "chat_completion")
