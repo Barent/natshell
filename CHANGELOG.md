@@ -4,26 +4,36 @@ All notable changes to NatShell will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [1.0.52] - 2026-12-07
 
 ### Added
 
-- New `coder` tier: Qwen3.5-35B-A3B MoE (~22 GB, 3B-active, needs 24+ GB RAM)
-- Setup wizard and installer now offer the `coder` tier alongside the existing presets
+- New `coder` tier: Qwen3.5-35B-A3B MoE (~22 GB, 3B-active, needs 24+ GB RAM) (#60)
+- Setup wizard and installer now offer the `coder` tier alongside the existing presets (#60)
 - First-setup (wizard) and `install.sh` now write a commented reference of the
   common config options into the generated `config.toml`, so users can discover
   and uncomment model tuning, `[agent]`, `[safety]`, `[ui]`, remote API, Ollama,
-  and `/profile` presets right from the file — without leaving their editor
+  and `/profile` presets right from the file — without leaving their editor (#60)
+- SSE token streaming (`stream_completion`) on `RemoteEngine` for live output with
+  Ollama and remote OpenAI-compatible APIs, with fragmented multi-chunk tool-call
+  reassembly and SSE keep-alive/reasoning delta handling (#62)
+- Automatic retries with exponential backoff, jitter, and `Retry-After` support
+  (delta-seconds and HTTP-date) for HTTP `429` rate limits and `500`/`502`/`503`/`504`/`529`
+  transient errors on `RemoteEngine` (#62)
+- `--stats-file PATH` option for `--headless` and `--plan` runs to emit structured
+  JSON execution metrics (#62)
+- Large-context read-only tool-batching hint in the system prompt for non-compact
+  models while keeping strict one-at-a-time guidance for compact (<=16K) models (#62)
 
 ### Updated
 
 - Bundled Qwen tiers upgraded from 3.0 to 3.5: `light` is now Qwen3.5-4B
   (unsloth/Qwen3.5-4B-GGUF, ~2.7 GB) and `standard` is now Qwen3.5-9B
-  (unsloth/Qwen3.5-9B-GGUF, ~5.7 GB), both with native 262K context
+  (unsloth/Qwen3.5-9B-GGUF, ~5.7 GB), both with native 262K context (#60)
 - Ollama/remote default model references updated from `qwen3:4b` to `qwen3.5:4b`
-  and profile examples to `qwen3.5:9b` / `qwen3.5:35b-a3b` / `qwen3.5:27b`
+  and profile examples to `qwen3.5:9b` / `qwen3.5:35b-a3b` / `qwen3.5:27b` (#60)
 - Auto context sizing for 9B+ models raised to 32K (was 8K), matching
-  Qwen3.5's native 262K window
+  Qwen3.5's native 262K window (#60)
 
 ### Security
 
@@ -32,7 +42,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   (`hf_revision`) plus the file's sha256 digest, which is verified locally
   before the model is first loaded. A repo whose `main` later moves — or a
   compromised distributor re-uploading under the same name — can no longer
-  serve different bytes to new installs.
+  serve different bytes to new installs (#61)
 
 ## [1.0.51] - 2026-10-30
 
