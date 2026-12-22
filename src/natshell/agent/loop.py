@@ -59,6 +59,7 @@ from natshell.scaling import (
 from natshell.tools import edit_file as _edit_file_mod
 from natshell.tools import execute_shell as _exec_shell_mod
 from natshell.tools import read_file as _read_file_mod
+from natshell.tools.context import ToolContext, reset_tool_context, set_tool_context
 from natshell.tools.file_tracker import reset_tracker
 from natshell.tools.limits import ToolLimits
 from natshell.tools.registry import ToolRegistry
@@ -102,11 +103,20 @@ class AgentLoop:
         inject_skills_in_compact: bool = False,
         compaction: CompactionConfig | None = None,
         autotune: AutotuneConfig | None = None,
+        tool_context: ToolContext | None = None,
+        hooks_config: Any = None,
     ) -> None:
         self.engine = engine
         self.tools = tools
         self.safety = safety
         self.config = config
+        self.tool_context = tool_context or ToolContext()
+        if hooks_config is not None and getattr(hooks_config, "has_any", False):
+            from natshell.agent.hooks import HookRunner
+
+            self._hook_runner: Any = HookRunner(hooks_config)
+        else:
+            self._hook_runner = None
         self.fallback_config = fallback_config
         self._prompt_config = prompt_config
         # R2-5: LLM compaction tier (off by default → extractive only)
@@ -159,13 +169,16 @@ class AgentLoop:
             n_ctx = 4096
         compact = n_ctx < 16384
 
-        # Working memory injection
+        # Working memory + project instructions (AGENTS.md / CLAUDE.md) injection
         working_memory: str | None = None
         memory_path_str = ""
+        project_instructions: str | None = None
+        project_instructions_path = ""
         effective_chars = self._memory_config.max_chars
         if self._memory_config.enabled:
             from natshell.agent.working_memory import (
                 effective_memory_chars,
+                load_project_instructions,
                 load_working_memory,
                 memory_file_path,
                 should_inject_memory,
@@ -178,6 +191,10 @@ class AgentLoop:
                 mem = load_working_memory(Path.cwd(), effective_chars)
                 if mem is not None:
                     working_memory = mem.content
+                proj = load_project_instructions(Path.cwd(), effective_chars)
+                if proj is not None:
+                    project_instructions = proj.content
+                    project_instructions_path = str(proj.source)
 
         system_prompt = build_system_prompt(
             system_context,
@@ -186,6 +203,8 @@ class AgentLoop:
             working_memory=working_memory,
             memory_path=memory_path_str,
             max_memory_chars=effective_chars,
+            project_instructions=project_instructions,
+            project_instructions_path=project_instructions_path,
             skills=self._skills or None,
             inject_skills_in_compact=self._inject_skills_in_compact,
         )
@@ -214,12 +233,16 @@ class AgentLoop:
         if not should_inject_memory(n_ctx, self._memory_config.min_ctx):
             return None
 
-        from natshell.agent.working_memory import effective_memory_chars
+        from natshell.agent.working_memory import (
+            effective_memory_chars,
+            load_project_instructions,
+        )
 
         effective_chars = effective_memory_chars(n_ctx, self._memory_config.max_chars)
         mem = load_working_memory(Path.cwd(), effective_chars)
         content = mem.content if mem else None
         mem_path = str(memory_file_path(Path.cwd()))
+        proj = load_project_instructions(Path.cwd(), effective_chars)
 
         compact = n_ctx < 16384
         system_prompt = build_system_prompt(
@@ -229,6 +252,8 @@ class AgentLoop:
             working_memory=content,
             memory_path=mem_path,
             max_memory_chars=effective_chars,
+            project_instructions=proj.content if proj else None,
+            project_instructions_path=str(proj.source) if proj else "",
             skills=self._skills or None,
             inject_skills_in_compact=self._inject_skills_in_compact,
         )
@@ -500,9 +525,11 @@ class AgentLoop:
         else:
             self._context_tool_filter = None
 
-        # Scale tool limits with context window
+        # Scale tool limits with context window (per-session ToolContext +
+        # module-level fallbacks for backward compatibility)
         max_output = self._effective_max_output_chars(n_ctx)
         read_lines = self._effective_read_file_lines(n_ctx)
+        self.tool_context.configure_limits(max_output, read_lines)
         _exec_shell_mod.configure_limits(max_output)
         _read_file_mod.configure_limits(read_lines)
         edit_limits = ToolLimits(max_output_chars=max_output, read_file_lines=read_lines)
@@ -623,6 +650,7 @@ class AgentLoop:
         stats = RunStats(t0=time.monotonic())
         steps_used = 0
 
+        ctx_token = set_tool_context(self.tool_context)
         try:
             max_steps = getattr(self, "_max_steps", self.config.max_steps)
             for step in range(max_steps):
@@ -647,6 +675,7 @@ class AgentLoop:
                 yield AgentEvent(type=EventType.THINKING)
 
                 # Progressively tighten output truncation as steps are consumed
+                self.tool_context.apply_step_scaling(step, max_steps)
                 _exec_shell_mod.configure_step_scaling(step, max_steps)
 
                 # Compress old tool exchanges every 3 steps, then trim context
@@ -660,25 +689,41 @@ class AgentLoop:
                 if event is not None:
                     yield event
 
-                # Get model response.  R2-1 token streaming: when the engine
-                # conforms to the StreamingEngine protocol, the response is
-                # drained from stream_completion() inline — each token delta is
-                # surfaced (between THINKING and the first outcome, in arrival
-                # order) as a THINKING_TOKEN event, and the terminal
-                # CompletionResult (produced by the engine's *same* parse
-                # pipeline as the blocking call) lands in `result` exactly
-                # where the blocking call used to put it, so every downstream
-                # branch is unchanged.  Engines without streaming (Remote
-                # fallbacks, plain mock engines) keep the historical blocking
-                # call; a stream that fails falls back to it before the
-                # recovery ladder is consulted, and a failure that survives the
-                # fallback propagates to that same ladder.
-                token_events: list[AgentEvent] = []
+                # Get model response.  When the engine conforms to
+                # StreamingEngine, stream_completion() is drained live: each
+                # StreamChunk is yielded immediately as a THINKING_TOKEN event
+                # while generation is still in flight.  A failing stream falls
+                # back to the blocking chat_completion before consulting the
+                # recovery ladder.
                 try:
                     t0 = time.monotonic()
                     tool_schemas = self.tools.get_tool_schemas(allowed=effective_filter)
                     if isinstance(self.engine, StreamingEngine):
-                        result = await self._stream_response(tool_schemas, token_events)
+                        streamer: Any = self.engine
+                        req_kwargs = {
+                            "messages": self.messages,
+                            "tools": tool_schemas,
+                            "temperature": self.config.temperature,
+                            "max_tokens": self._max_tokens,
+                        }
+                        result_opt: CompletionResult | None = None
+                        try:
+                            async for item in streamer.stream_completion(**req_kwargs):
+                                if isinstance(item, StreamChunk):
+                                    if item.text:
+                                        yield AgentEvent(
+                                            type=EventType.THINKING_TOKEN,
+                                            data=item.text,
+                                        )
+                                elif isinstance(item, CompletionResult):
+                                    result_opt = item
+                            if result_opt is None:
+                                raise RuntimeError(
+                                    "stream_completion did not yield a terminal result"
+                                )
+                            result = result_opt
+                        except Exception:
+                            result = await self.engine.chat_completion(**req_kwargs)
                     else:
                         result = await self.engine.chat_completion(
                             messages=self.messages,
@@ -700,11 +745,6 @@ class AgentLoop:
 
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 stats.accumulate(result, elapsed_ms)
-
-                # Live token deltas (if the engine speaks streaming) go next —
-                # after THINKING, before the first outcome of this step.
-                for ev in token_events:
-                    yield ev
 
                 # Calibrate budget + proactive compaction (may yield event)
                 event = await self._apply_inference_feedback(result)
@@ -778,20 +818,38 @@ class AgentLoop:
                     # tests/test_tool_dispatch.py), and the run then continues
                     # to the next LLM step so the model sees the CRITICAL
                     # suffix and stops repeating.
-                    dispatch = await dispatch_tool_batch(
-                        result.tool_calls,
-                        tools=self.tools,
-                        safety=self.safety,
-                        guard=self._repetition_guard,
-                        confirm_callback=confirm_callback,
-                        password_callback=password_callback,
-                        steps_used=steps_used,
-                        max_steps=max_steps,
-                        append_exchange=self._append_tool_exchange,
-                        stream_output=stream_output,
-                    )
-                    for ev in dispatch.events:
-                        yield ev
+                    event_queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
+
+                    async def _run_batch() -> None:
+                        try:
+                            await dispatch_tool_batch(
+                                result.tool_calls,
+                                tools=self.tools,
+                                safety=self.safety,
+                                guard=self._repetition_guard,
+                                confirm_callback=confirm_callback,
+                                password_callback=password_callback,
+                                steps_used=steps_used,
+                                max_steps=max_steps,
+                                append_exchange=self._append_tool_exchange,
+                                stream_output=stream_output,
+                                on_event=event_queue.put_nowait,
+                                hook_runner=self._hook_runner,
+                            )
+                        finally:
+                            event_queue.put_nowait(None)
+
+                    batch_task = asyncio.create_task(_run_batch())
+                    try:
+                        while True:
+                            ev = await event_queue.get()
+                            if ev is None:
+                                break
+                            yield ev
+                    finally:
+                        if not batch_task.done():
+                            batch_task.cancel()
+                        await batch_task
 
                     # Continue the loop — model will see tool results and decide next step
                     continue
@@ -876,6 +934,15 @@ class AgentLoop:
                 metrics=stats.run_stats(steps_used, time.monotonic()),
             )
         finally:
+            reset_tool_context(ctx_token)
+            if self._hook_runner is not None:
+                try:
+                    last_resp = ""
+                    if self.messages and self.messages[-1].get("role") == "assistant":
+                        last_resp = str(self.messages[-1].get("content") or "")
+                    await self._hook_runner.run_stop(steps_used, last_resp)
+                except Exception:
+                    logger.debug("Stop hook failed", exc_info=True)
             # R2-6 (recording half): persist cumulative run stats exactly
             # once per run, on every terminal path (response, error,
             # max-steps, degenerate, truncated, or an escaping
@@ -997,6 +1064,7 @@ class AgentLoop:
             self.messages = [self.messages[0]]
         else:
             self.messages = []
+        self.tool_context.reset_tracker()
         reset_tracker()
         self._repetition_guard.reset()
         # Drain any pending queued messages

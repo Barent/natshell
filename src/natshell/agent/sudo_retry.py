@@ -22,6 +22,7 @@ from typing import Any, Callable
 from natshell.agent.events import AgentEvent, EventType
 from natshell.inference.engine import ToolCall
 from natshell.safety.classifier import Risk, SafetyClassifier
+from natshell.safety.sandbox import unsandboxed
 from natshell.tools.execute_shell import (
     _has_sudo_invocation,
     needs_sudo_password,
@@ -115,9 +116,11 @@ async def run(
             return SudoRetryOutcome(status="declined_confirm")
 
     # Restart thinking animation before execution (exactly as the inline
-    # version did before the retry).
+    # version did before the retry).  Run unsandboxed so sudo can actually
+    # elevate (bwrap sets PR_SET_NO_NEW_PRIVS which blocks setuid).
     emit(AgentEvent(type=EventType.THINKING))
-    tool_result = await tools.execute(tool_call.name, retry_args)
+    with unsandboxed():
+        tool_result = await tools.execute(tool_call.name, retry_args)
     return SudoRetryOutcome(
         status="retried", tool_result=tool_result, retry_args=retry_args
     )

@@ -315,128 +315,82 @@ def main() -> None:
             use_remote = False
 
     if not use_remote:
+        from natshell.inference.llama_server import LlamaServerEngine, find_llama_server
         from natshell.inference.local import LocalEngine
         from natshell.model_manager import resolve_local_model_path
 
         config.model.path = resolve_local_model_path(config)
-        print(f"Loading model: {config.model.path}...")
-        try:
-            engine = LocalEngine(
+        backend = (config.model.backend or "auto").lower()
+
+        def _start_llama_server() -> LlamaServerEngine:
+            print(f"Starting llama-server for: {config.model.path}...")
+            return LlamaServerEngine(
                 model_path=config.model.path,
                 n_ctx=config.model.n_ctx,
                 n_threads=config.model.n_threads,
                 n_gpu_layers=config.model.n_gpu_layers,
                 main_gpu=config.model.main_gpu,
-                prompt_cache=config.model.prompt_cache,
-                prompt_cache_mb=config.model.prompt_cache_mb,
+                binary=config.model.llama_server_bin,
+                extra_args=config.model.llama_server_args,
             )
-        except ModuleNotFoundError:
-            from natshell.platform import is_arm64, is_windows
 
-            print("\nERROR: llama-cpp-python is not installed.\n")
-            if is_windows() and is_arm64():
-                print(
-                    "On Windows ARM64, MSVC cannot compile llama.cpp.\n"
-                    "Build with clang-cl instead:\n"
-                    "\n"
-                    '  $env:CMAKE_ARGS="-G Ninja'
-                    " -DCMAKE_C_COMPILER=clang-cl"
-                    ' -DCMAKE_CXX_COMPILER=clang-cl"\n'
-                    "  pip install llama-cpp-python"
-                    " --no-binary llama-cpp-python"
-                    " --no-cache-dir\n"
-                    "\n"
-                    "Requires: Visual Studio 2022 with"
-                    ' "C++ Clang Compiler for Windows"'
-                    " component.\n"
+        if backend == "llama-server":
+            engine = _start_llama_server()
+        else:
+            print(f"Loading model: {config.model.path}...")
+            try:
+                engine = LocalEngine(
+                    model_path=config.model.path,
+                    n_ctx=config.model.n_ctx,
+                    n_threads=config.model.n_threads,
+                    n_gpu_layers=config.model.n_gpu_layers,
+                    main_gpu=config.model.main_gpu,
+                    prompt_cache=config.model.prompt_cache,
+                    prompt_cache_mb=config.model.prompt_cache_mb,
                 )
-            elif is_windows():
-                print(
-                    "Install it with:\n"
-                    "  pip install llama-cpp-python\n"
-                    "\n"
-                    "For GPU acceleration (CUDA or Vulkan), build"
-                    " from source:\n"
-                    '  $env:CMAKE_ARGS="-DGGML_CUDA=on"  '
-                    " # NVIDIA CUDA\n"
-                    '  $env:CMAKE_ARGS="-DGGML_VULKAN=on" '
-                    " # AMD/Intel Vulkan\n"
-                    "  pip install llama-cpp-python"
-                    " --no-binary llama-cpp-python"
-                    " --no-cache-dir\n"
-                    "\n"
-                    "Requires: Visual Studio 2022 with"
-                    ' "Desktop development with C++"'
-                    " workload.\n"
-                )
-            else:
-                print(
-                    "Install it with:\n"
-                    "  pip install llama-cpp-python\n"
-                )
-            print(
-                "Or use Ollama instead"
-                + (" (recommended on Windows):\n" if is_windows()
-                   else ":\n")
-                + "  1. Install Ollama from https://ollama.com\n"
-                "  2. ollama pull qwen3.5:9b\n"
-                '  3. Set preferred = "remote" and'
-                ' url = "http://localhost:11434/v1"'
-                " in config.toml\n"
-            )
-            # Show NPU hint if detected
-            if is_windows():
-                try:
-                    from natshell.gpu import detect_npu
-
-                    npu = detect_npu()
-                    if npu:
-                        npu_backend = (
-                            "Snapdragon NPU" if npu.vendor == "qualcomm"
-                            else "NPU"
-                        )
-                        print(
-                            f"  Detected NPU: {npu.name}\n"
-                            f"  Ollama supports {npu_backend}"
-                            " acceleration out of the box.\n"
-                        )
-                except Exception:
-                    pass
-            sys.exit(1)
-        try:
-            from llama_cpp import llama_supports_gpu_offload
-
-            if config.model.n_gpu_layers != 0 and not llama_supports_gpu_offload():
-                from natshell.gpu import detect_gpus
-                from natshell.platform import is_macos, is_windows
-
-                gpus = detect_gpus()
-                if is_macos():
-                    gpu_flag = "-DGGML_METAL=on"
+            except ModuleNotFoundError:
+                if backend == "auto" and find_llama_server(config.model.llama_server_bin):
+                    print(
+                        "llama-cpp-python not installed — falling back to managed llama-server."
+                    )
+                    engine = _start_llama_server()
                 else:
-                    gpu_flag = "-DGGML_VULKAN=on"
+                    _print_missing_llama_cpp_and_exit()
+        if isinstance(engine, LocalEngine):
+            try:
+                from llama_cpp import llama_supports_gpu_offload
 
-                print(
-                    "WARNING: GPU offloading requested but llama-cpp-python"
-                    " was built without GPU support."
-                )
-                if gpus:
-                    gpu = gpus[0]
-                    vram = f" ({gpu.vram_mb} MB VRAM)" if gpu.vram_mb else ""
-                    print(f"  Detected GPU: {gpu.name}{vram}")
+                if config.model.n_gpu_layers != 0 and not llama_supports_gpu_offload():
+                    from natshell.gpu import detect_gpus
+                    from natshell.platform import is_macos, is_windows
 
-                print(
-                    f"  Reinstall with: CMAKE_ARGS=\"{gpu_flag}\""
-                    " pip install llama-cpp-python"
-                    " --no-binary llama-cpp-python --force-reinstall"
-                )
+                    gpus = detect_gpus()
+                    if is_macos():
+                        gpu_flag = "-DGGML_METAL=on"
+                    else:
+                        gpu_flag = "-DGGML_VULKAN=on"
 
-                if is_windows():
-                    _print_windows_gpu_hint()
-                elif not is_macos():
-                    _print_vulkan_dep_hint()
-        except ImportError:
-            pass
+                    print(
+                        "WARNING: GPU offloading requested but llama-cpp-python"
+                        " was built without GPU support."
+                    )
+                    if gpus:
+                        gpu = gpus[0]
+                        vram = f" ({gpu.vram_mb} MB VRAM)" if gpu.vram_mb else ""
+                        print(f"  Detected GPU: {gpu.name}{vram}")
+
+                    print(
+                        f"  Reinstall with: CMAKE_ARGS=\"{gpu_flag}\""
+                        " pip install llama-cpp-python"
+                        " --no-binary llama-cpp-python --force-reinstall"
+                    )
+
+                    if is_windows():
+                        _print_windows_gpu_hint()
+                    elif not is_macos():
+                        _print_vulkan_dep_hint()
+            except ImportError:
+                pass
         print("Model loaded.")
 
     # Build the tool registry
@@ -462,6 +416,30 @@ def main() -> None:
     enabled_skills = skill_registry.enabled()
     if enabled_skills:
         print(f"Loaded {len(enabled_skills)} skill(s)")
+
+    # Connect external MCP client servers (if configured under [mcp.servers.*])
+    mcp_manager = None
+    if config.mcp.servers:
+        from natshell.mcp_client import McpClientManager
+
+        mcp_manager = McpClientManager(config.mcp.servers)
+        mcp_errors = asyncio.run(mcp_manager.connect_all())
+        for err in mcp_errors:
+            print(f"WARNING: {err}")
+        n_mcp_tools = mcp_manager.register_tools(tools)
+        if n_mcp_tools:
+            print(
+                f"Connected to {len(mcp_manager.connected_servers)} MCP server(s) "
+                f"({n_mcp_tools} tool(s))"
+            )
+
+    # Configure OS-level sandbox for shell execution
+    from natshell.tools.context import ToolContext
+    from natshell.tools.execute_shell import configure_sandbox
+
+    sandbox_cfg = config.safety.sandbox_config()
+    configure_sandbox(sandbox_cfg)
+    tool_context = ToolContext(sandbox_config=sandbox_cfg)
 
     # Build the safety classifier
     from natshell.safety.classifier import SafetyClassifier
@@ -512,6 +490,8 @@ def main() -> None:
         inject_skills_in_compact=config.skills.inject_in_compact,
         compaction=config.compaction,
         autotune=config.autotune,
+        tool_context=tool_context,
+        hooks_config=config.hooks,
     )
 
     # Gather system context and initialize agent
@@ -580,11 +560,63 @@ def main() -> None:
         console_handler.setLevel(logging.CRITICAL)
         app.run()
     finally:
+        if mcp_manager is not None:
+            try:
+                asyncio.run(mcp_manager.close())
+            except Exception:
+                pass
         if hasattr(engine, "close"):
             try:
                 asyncio.run(engine.close())
             except Exception:
                 pass
+
+
+def _print_missing_llama_cpp_and_exit() -> None:
+    """Print install instructions when neither llama-cpp-python nor llama-server is available."""
+    from natshell.platform import is_arm64, is_windows
+
+    print("\nERROR: llama-cpp-python is not installed (and llama-server was not found on PATH).\n")
+    if is_windows() and is_arm64():
+        print(
+            "On Windows ARM64, MSVC cannot compile llama.cpp.\n"
+            "Build with clang-cl instead:\n"
+            "\n"
+            '  $env:CMAKE_ARGS="-G Ninja'
+            " -DCMAKE_C_COMPILER=clang-cl"
+            ' -DCMAKE_CXX_COMPILER=clang-cl"\n'
+            "  pip install llama-cpp-python"
+            " --no-binary llama-cpp-python"
+            " --no-cache-dir\n"
+            "\n"
+            "Requires: Visual Studio 2022 with"
+            ' "C++ Clang Compiler for Windows"'
+            " component.\n"
+        )
+    elif is_windows():
+        print(
+            "Install it with:\n"
+            "  pip install llama-cpp-python\n"
+            "\n"
+            "For GPU acceleration (CUDA or Vulkan), build from source:\n"
+            '  $env:CMAKE_ARGS="-DGGML_CUDA=on"   # NVIDIA CUDA\n'
+            '  $env:CMAKE_ARGS="-DGGML_VULKAN=on" # AMD/Intel Vulkan\n'
+            "  pip install llama-cpp-python --no-binary llama-cpp-python --no-cache-dir\n"
+        )
+    else:
+        print(
+            "Install llama-cpp-python:\n"
+            "  pip install llama-cpp-python\n"
+            "Or install llama.cpp (llama-server) and set [model] backend = \"llama-server\".\n"
+        )
+    print(
+        "Or use Ollama instead"
+        + (" (recommended on Windows):\n" if is_windows() else ":\n")
+        + "  1. Install Ollama from https://ollama.com\n"
+        "  2. ollama pull qwen3.5:9b\n"
+        '  3. Set preferred = "remote" and url = "http://localhost:11434/v1" in config.toml\n'
+    )
+    sys.exit(1)
 
 
 def _print_vulkan_dep_hint() -> None:

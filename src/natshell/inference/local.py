@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -349,7 +350,11 @@ class LocalEngine:
         if tools:
             messages = self._inject_tools(messages, tools)
 
-        def _run_stream():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        cancel_event = threading.Event()
+
+        def _run_stream() -> None:
             chunks: list[str] = []
             finish_reason = "stop"
             usage: dict[str, Any] = {}
@@ -358,46 +363,71 @@ class LocalEngine:
             # stream=True (a generator of chunk dicts), so annotate via Any
             # to iterate it cleanly.
             stream: Any = self.llm.create_chat_completion
-            for item in stream(
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                repeat_penalty=1.1,
-                stream=True,
-            ):
-                if not isinstance(item, dict):
-                    continue
-                choice = (item.get("choices") or [{}])[0]
-                if not isinstance(choice, dict):
-                    continue
-                text = (choice.get("delta") or {}).get("content")
-                if text is None:
-                    delta = choice.get("message")
-                    if isinstance(delta, dict):
-                        text = delta.get("content")
-                if text:
-                    chunks.append(text)
-                fr = choice.get("finish_reason")
-                if fr:
-                    finish_reason = fr
-                if isinstance(item.get("usage"), dict) and item["usage"]:
-                    usage = item["usage"]
-            return chunks, finish_reason, usage
+            try:
+                for item in stream(
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    repeat_penalty=1.1,
+                    stream=True,
+                ):
+                    if cancel_event.is_set():
+                        break
+                    if not isinstance(item, dict):
+                        continue
+                    choice = (item.get("choices") or [{}])[0]
+                    if not isinstance(choice, dict):
+                        continue
+                    text = (choice.get("delta") or {}).get("content")
+                    if text is None:
+                        delta = choice.get("message")
+                        if isinstance(delta, dict):
+                            text = delta.get("content")
+                    if text:
+                        chunks.append(text)
+                        loop.call_soon_threadsafe(queue.put_nowait, ("chunk", text))
+                    fr = choice.get("finish_reason")
+                    if fr:
+                        finish_reason = fr
+                    if isinstance(item.get("usage"), dict) and item["usage"]:
+                        usage = item["usage"]
+                loop.call_soon_threadsafe(
+                    queue.put_nowait, ("done", (chunks, finish_reason, usage))
+                )
+            except BaseException as exc:
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", exc))
 
+        worker = asyncio.create_task(asyncio.to_thread(_run_stream))
+        chunks: list[str] = []
+        finish_reason = "stop"
+        usage: dict[str, Any] = {}
         try:
-            chunks, finish_reason, usage = await asyncio.to_thread(_run_stream)
-        except ValueError as e:
-            err_str = str(e).lower()
-            if "context window" in err_str or "exceed" in err_str:
-                from natshell.inference.remote import ContextOverflowError
+            while True:
+                kind, payload = await queue.get()
+                if kind == "chunk":
+                    yield StreamChunk(text=payload)
+                elif kind == "error":
+                    exc = payload
+                    if isinstance(exc, ValueError):
+                        err_str = str(exc).lower()
+                        if "context window" in err_str or "exceed" in err_str:
+                            from natshell.inference.remote import ContextOverflowError
 
-                raise ContextOverflowError(
-                    f"Prompt exceeds local model context window ({self.n_ctx} tokens): {e}"
-                ) from e
-            raise
+                            raise ContextOverflowError(
+                                f"Prompt exceeds local model context window "
+                                f"({self.n_ctx} tokens): {exc}"
+                            ) from exc
+                    raise exc
+                elif kind == "done":
+                    chunks, finish_reason, usage = payload
+                    break
+        finally:
+            cancel_event.set()
+            try:
+                await worker
+            except Exception:
+                pass
 
-        for text in chunks:
-            yield StreamChunk(text=text)
         # Reuse the full parse pipeline over the buffered content so tool
         # parsing, think-residue stripping and degenerate detection are
         # identical to the non-streaming path.

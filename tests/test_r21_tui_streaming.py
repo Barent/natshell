@@ -189,6 +189,7 @@ class TestLoopTokenStreaming:
                         )
                     ],
                 ),
+                CompletionResult(content="Done."),
             ],
         )
         agent = _make_agent(engine)
@@ -196,7 +197,8 @@ class TestLoopTokenStreaming:
 
         types = [e.type for e in events]
         tokens = [e for e in events if e.type == EventType.THINKING_TOKEN]
-        assert [t.data for t in tokens] == ["run", " it"]
+        # Step 1 emits ["run", " it"] before tool execution; step 2 emits before "Done."
+        assert [t.data for t in tokens[:2]] == ["run", " it"]
         # Tools still dispatch exactly as before, after the tokens.
         assert types.index(EventType.THINKING_TOKEN) < types.index(EventType.EXECUTING)
         assert EventType.EXECUTING in types

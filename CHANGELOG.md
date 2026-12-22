@@ -4,6 +4,40 @@ All notable changes to NatShell will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.1.0] - 2026-12-22
+
+### Added
+
+- **OS-level sandboxing** (`[safety.sandbox]`): optional kernel-enforced filesystem
+  and network isolation for `execute_shell` via `bwrap` (Linux) and `sandbox-exec`
+  Seatbelt (macOS), with `/sandbox` TUI command (`status`, `on`, `off`, `net on/off`)
+  and per-command unsandboxed escape hatches for `sudo` and sandbox-denied retries
+- **Managed `llama-server` backend** (`[model] backend = "llama-server" | "auto"`):
+  spawns upstream `llama.cpp`'s `llama-server` on a free loopback port with `--jinja`
+  and delegates OpenAI-compatible HTTP/SSE streaming through `RemoteEngine`, with
+  automatic fallback when `llama-cpp-python` is not installed
+- **MCP client support** (`[mcp.servers.<name>]`): connect to external stdio MCP
+  servers, fail-closed `requires_confirmation = true` by default, plus `lazy = true`
+  mode exposing `mcp_list_tools` and `mcp_call_tool` (2 tool slots) for small contexts
+- **Lifecycle hooks** (`[[hooks.pre_tool_use]]`, `[[hooks.post_tool_use]]`,
+  `[[hooks.stop]]`, `[[hooks.session_start]]`): user-configured shell hooks with
+  JSON stdin payloads, exit-code `2` / JSON block decisions, and post-tool feedback
+  appended directly to tool results
+- **Repo-root `AGENTS.md` discovery**: automatically loads `AGENTS.md` (with
+  `CLAUDE.md` fallback) from `cwd` up to the project root as `<project_instructions>`,
+  layered alongside `.natshell/agents.md` writable working memory
+- **Per-session `ToolContext` isolation**: isolates `ToolLimits`, step-scaling
+  baselines, `FileReadTracker`, and `SandboxConfig` per asyncio task via `ContextVar`
+
+### Fixed
+
+- **True live streaming end-to-end**: un-buffered `LocalEngine.stream_completion`
+  (worker-thread `asyncio.Queue` via `call_soon_threadsafe`), `AgentLoop`
+  `THINKING_TOKEN` yielding, and `tool_dispatch` live `TOOL_OUTPUT` chunks so tokens
+  and shell stdout stream in real time instead of flushing after completion
+- **Parallel tool batch ordering**: `dispatch_tool_batch` now flushes parallel
+  read-only exchanges in deterministic batch order regardless of completion timing
+
 ## [1.0.52] - 2026-12-07
 
 ### Added

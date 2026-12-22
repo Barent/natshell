@@ -33,6 +33,8 @@ def build_system_prompt(
     working_memory: str | None = None,
     memory_path: str = "",
     max_memory_chars: int = 4000,
+    project_instructions: str | None = None,
+    project_instructions_path: str = "",
     skills: list[Skill] | None = None,
     inject_skills_in_compact: bool = False,
 ) -> str:
@@ -235,6 +237,19 @@ If the user asks about NatShell, its commands, settings, safety rules, or troubl
         lines.append("</available_skills>")
         skills_section = "\n\n" + "\n".join(lines)
 
+    instructions_section = ""
+    if project_instructions and not compact:
+        source_note = (
+            f" (loaded from `{project_instructions_path}`)"
+            if project_instructions_path
+            else ""
+        )
+        instructions_section = (
+            f"\n\n## Project Instructions\n\n"
+            f"Follow these repository instructions{source_note}:\n\n"
+            f"<project_instructions>\n{project_instructions}\n</project_instructions>"
+        )
+
     memory_section = ""
     if working_memory and not compact:
         memory_section = (
@@ -249,4 +264,13 @@ If the user asks about NatShell, its commands, settings, safety rules, or troubl
     if prompt_config and prompt_config.extra_instructions:
         custom_section = f"\n\n## Additional Instructions\n\n{prompt_config.extra_instructions}"
 
-    return header + skills_section + code_section + memory_section + extra_sections + custom_section + "\n\n/no_think"
+    return (
+        header
+        + skills_section
+        + code_section
+        + instructions_section
+        + memory_section
+        + extra_sections
+        + custom_section
+        + "\n\n/no_think"
+    )

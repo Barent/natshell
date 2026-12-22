@@ -45,6 +45,7 @@ _READ_ONLY_TOOLS = frozenset(
         "skill",
         "fetch_url",
         "kiwix_search",
+        "mcp_list_tools",
     }
 )
 

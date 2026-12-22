@@ -282,3 +282,44 @@ inject_in_compact = false
 # max_multiplier = 1.4     # ...but never more than ×1.4 in one step
 # min_increase = 1000      # ...nor a growth smaller than 1000 tokens
 # max_value = 65536        # ...nor above the hard 64K ceiling
+
+# ─── Local Model Backend (llama-server) ───────────────────────────────────
+# Set inside [model] above:
+#   backend = "auto"           # "auto" | "llama-cpp-python" | "llama-server"
+#   llama_server_bin = ""      # Optional explicit path to llama-server binary
+#   llama_server_args = []     # Extra CLI flags (e.g. ["--flash-attn"])
+
+# ─── OS-Level Sandboxing ──────────────────────────────────────────────────
+# Optional kernel-enforced filesystem & network isolation for execute_shell
+# (bubblewrap `bwrap` on Linux, Seatbelt `sandbox-exec` on macOS).
+#
+# [safety.sandbox]
+# backend = "off"              # "off" | "auto" | "bwrap" | "seatbelt"
+# writable_paths = []          # Additional host paths mounted read-write
+# allow_network = false        # Allow outbound network inside sandbox
+# strict = false               # Error instead of falling back if backend missing
+
+# ─── Lifecycle Hooks ──────────────────────────────────────────────────────
+# Run shell commands on agent lifecycle events. Each hook receives JSON on stdin.
+# A pre_tool_use hook exiting with code 2 (or emitting {"decision": "block"})
+# blocks the tool call; post_tool_use stdout is appended to the tool result.
+#
+# [[hooks.pre_tool_use]]
+# matcher = "execute_shell"
+# command = "/path/to/policy-check.sh"
+# timeout = 15
+#
+# [[hooks.post_tool_use]]
+# matcher = "edit_file|write_file"
+# command = "ruff check --quiet ."
+# timeout = 15
+
+# ─── External MCP Client Servers ──────────────────────────────────────────
+# Connect to external stdio MCP servers and expose their tools to the agent.
+# Set lazy = true for large catalogs so they only consume 2 tool slots.
+#
+# [mcp.servers.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# lazy = true
+# requires_confirmation = true

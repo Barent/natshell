@@ -32,6 +32,63 @@ class WorkingMemory:
     is_project_local: bool  # True if from {project}/.natshell/agents.md
 
 
+@dataclass
+class ProjectInstructions:
+    """Loaded repository-level instruction file (AGENTS.md / CLAUDE.md)."""
+
+    content: str  # Raw markdown, truncated to max_chars
+    source: Path  # File path it was loaded from
+
+
+# Standard cross-harness project instruction filenames, in priority order.
+_PROJECT_INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
+
+
+def find_project_instructions(cwd: Path) -> Path | None:
+    """Locate a standard project instruction file (AGENTS.md or CLAUDE.md).
+
+    Walks from *cwd* up to the project root (if inside a project) or checks
+    *cwd* alone if outside a project.  Prefers ``AGENTS.md`` over
+    ``CLAUDE.md`` at each directory level so closer overrides win.
+    """
+    start = cwd.resolve()
+    root = find_project_root(start)
+    stop_at = root if root is not None else start
+
+    current = start
+    while True:
+        for filename in _PROJECT_INSTRUCTION_FILES:
+            candidate = current / filename
+            if candidate.is_file():
+                return candidate
+        if current == stop_at or current.parent == current:
+            return None
+        current = current.parent
+
+
+def load_project_instructions(
+    cwd: Path, max_chars: int = 4000
+) -> ProjectInstructions | None:
+    """Load and truncate the nearest project instruction file (AGENTS.md/CLAUDE.md)."""
+    path = find_project_instructions(cwd)
+    if path is None:
+        return None
+
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Failed to read project instructions %s: %s", path, exc)
+        return None
+
+    if not content.strip():
+        return None
+
+    if len(content) > max_chars:
+        content = content[:max_chars] + "\n... (truncated)"
+
+    return ProjectInstructions(content=content, source=path)
+
+
 def find_project_root(start: Path) -> Path | None:
     """Walk up from *start* looking for a project root marker.
 

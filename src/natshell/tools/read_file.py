@@ -63,14 +63,18 @@ async def read_file(
     limit: int | None = None,
 ) -> ToolResult:
     """Read a file and return its contents."""
-    # Apply module-level default when caller doesn't specify
+    from natshell.tools.context import get_tool_context
+
+    ctx = get_tool_context()
+    effective_default = ctx.limits.read_file_lines if ctx is not None else _default_max_lines
+    # Apply per-session or module-level default when caller doesn't specify
     if max_lines is None and limit is None:
-        max_lines = _default_max_lines
+        max_lines = effective_default
     # Coerce params to int (LLMs may send strings like "63" or "63.0")
     try:
         max_lines = int(float(max_lines))
     except (TypeError, ValueError):
-        max_lines = _default_max_lines
+        max_lines = effective_default
     try:
         offset = int(float(offset))
     except (TypeError, ValueError):

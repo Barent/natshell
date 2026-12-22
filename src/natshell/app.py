@@ -24,6 +24,7 @@ from natshell.agent.plan_executor import (
 )
 from natshell.commands import (
     compact_chat,
+    handle_sandbox,
     handle_undo,
     show_help,
     show_history_info,
@@ -149,6 +150,11 @@ SLASH_COMMANDS = [
     ("/memory clear", "Clear working memory file"),
     ("/memory path", "Show memory file path"),
     ("/undo", "Undo the last file edit or write"),
+    ("/sandbox", "Show OS sandbox status"),
+    ("/sandbox on", "Enable OS sandboxing for this session"),
+    ("/sandbox off", "Disable OS sandboxing for this session"),
+    ("/sandbox net on", "Allow network inside OS sandbox"),
+    ("/sandbox net off", "Block network inside OS sandbox"),
     ("/save", "Save current session"),
     ("/load", "Load a saved session (list if no id)"),
     ("/sessions", "List saved sessions"),
@@ -602,6 +608,8 @@ class NatShellApp(App):
                 self._handle_memory(args, conversation)
             case "/undo":
                 self._handle_undo(conversation)
+            case "/sandbox":
+                handle_sandbox(self.agent, conversation, args)
             case "/save":
                 self._handle_save(args, conversation)
             case "/load":

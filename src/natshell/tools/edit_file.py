@@ -15,6 +15,14 @@ from natshell.tools.registry import ToolDefinition, ToolResult
 _limits = ToolLimits()
 
 
+def _effective_limits() -> ToolLimits:
+    """Return the active ToolContext's limits if bound, else module defaults."""
+    from natshell.tools.context import get_tool_context
+
+    ctx = get_tool_context()
+    return ctx.limits if ctx is not None else _limits
+
+
 def set_limits(limits: ToolLimits) -> None:
     global _limits
     _limits = limits
@@ -212,7 +220,7 @@ async def edit_file(
         region_count = region.count(old_text)
         if region_count == 0:
             hint = _fuzzy_match_hint(old_text, content)
-            max_preview_lines = max(50, _limits.max_output_chars // 80)
+            max_preview_lines = max(50, _effective_limits().max_output_chars // 80)
             all_file_lines = content.splitlines()
             preview_lines = all_file_lines[:max_preview_lines]
             preview = "\n".join(preview_lines)
@@ -248,7 +256,7 @@ async def edit_file(
         count = content.count(old_text)
         if count == 0:
             hint = _fuzzy_match_hint(old_text, content)
-            max_preview_lines = max(50, _limits.max_output_chars // 80)
+            max_preview_lines = max(50, _effective_limits().max_output_chars // 80)
             all_file_lines = content.splitlines()
             preview_lines = all_file_lines[:max_preview_lines]
             preview = "\n".join(preview_lines)

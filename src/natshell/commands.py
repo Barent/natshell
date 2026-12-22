@@ -40,6 +40,7 @@ def show_help(conversation: ScrollableContainer) -> None:
         "  [bold cyan]/memory clear[/]          Clear working memory file\n"
         "  [bold cyan]/memory path[/]           Show memory file path\n"
         "  [bold cyan]/undo[/]                  Undo last file edit or write\n"
+        "  [bold cyan]/sandbox [on|off|...][/] Toggle or inspect OS sandboxing\n"
         "  [bold cyan]/save [name][/]           Save current session\n"
         "  [bold cyan]/load [id][/]             Load a saved session\n"
         "  [bold cyan]/sessions[/]              List saved sessions\n"
@@ -271,3 +272,88 @@ def handle_undo(conversation: ScrollableContainer) -> None:
 
     success, message = get_backup_manager().undo_last()
     conversation.mount(SystemMessage(message))
+
+
+def handle_sandbox(
+    agent: AgentLoop,
+    conversation: ScrollableContainer,
+    args: str = "",
+) -> None:
+    """Handle ``/sandbox`` subcommands to inspect or toggle OS sandboxing at runtime."""
+    from dataclasses import replace
+
+    from natshell.safety.sandbox import (
+        VALID_SANDBOX_BACKENDS,
+        SandboxConfig,
+        detect_sandbox_backend,
+    )
+
+    cfg: SandboxConfig = agent.tool_context.sandbox_config or SandboxConfig()
+    tokens = args.strip().lower().split()
+    sub = tokens[0] if tokens else "status"
+
+    def _status_text(c: SandboxConfig) -> str:
+        detected = detect_sandbox_backend() or "none detected"
+        paths = ", ".join(c.writable_paths) if c.writable_paths else "(workspace + /tmp)"
+        return (
+            f"[bold]OS Sandbox[/]\n"
+            f"  Backend:        [bold cyan]{c.backend}[/] (host available: {detected})\n"
+            f"  Network:        {'allowed' if c.allow_network else 'blocked'}\n"
+            f"  Strict:         {'yes' if c.strict else 'no'}\n"
+            f"  Writable paths: {_escape(paths)}"
+        )
+
+    if sub == "status":
+        conversation.mount(SystemMessage(_status_text(cfg)))
+        return
+
+    if sub == "off":
+        if cfg.backend != "off":
+            agent.tool_context._prev_sandbox_backend = cfg.backend  # type: ignore[attr-defined]
+        new_cfg = replace(cfg, backend="off")
+        agent.tool_context.sandbox_config = new_cfg
+        conversation.mount(
+            SystemMessage(
+                "OS sandbox [bold yellow]disabled[/] for this session. "
+                "Use [bold cyan]/sandbox on[/] to re-enable."
+            )
+        )
+        return
+
+    if sub == "on":
+        prev = getattr(agent.tool_context, "_prev_sandbox_backend", None)
+        target = prev if prev and prev != "off" else "auto"
+        new_cfg = replace(cfg, backend=target)
+        agent.tool_context.sandbox_config = new_cfg
+        conversation.mount(
+            SystemMessage(
+                f"OS sandbox [bold green]enabled[/] (backend: [bold cyan]{target}[/])."
+            )
+        )
+        return
+
+    if sub in VALID_SANDBOX_BACKENDS:
+        if sub != "off":
+            agent.tool_context._prev_sandbox_backend = sub  # type: ignore[attr-defined]
+        new_cfg = replace(cfg, backend=sub)
+        agent.tool_context.sandbox_config = new_cfg
+        conversation.mount(
+            SystemMessage(f"OS sandbox backend set to [bold cyan]{sub}[/] for this session.")
+        )
+        return
+
+    if sub == "net" and len(tokens) >= 2 and tokens[1] in ("on", "off"):
+        allow = tokens[1] == "on"
+        new_cfg = replace(cfg, allow_network=allow)
+        agent.tool_context.sandbox_config = new_cfg
+        state = "allowed" if allow else "blocked"
+        conversation.mount(
+            SystemMessage(f"OS sandbox network access [bold cyan]{state}[/] for this session.")
+        )
+        return
+
+    conversation.mount(
+        SystemMessage(
+            "Usage: /sandbox [status|on|off|auto|bwrap|seatbelt|net on|net off]"
+        )
+    )

@@ -154,6 +154,9 @@ class ModelConfig:
     main_gpu: int = -1  # -1 = auto-detect best GPU
     prompt_cache: bool = True  # Enable llama-cpp-python RAM prompt cache
     prompt_cache_mb: int = 256  # Cache capacity in megabytes
+    backend: str = "auto"  # "auto" | "llama-cpp-python" | "llama-server"
+    llama_server_bin: str = ""  # Optional explicit path to llama-server
+    llama_server_args: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -186,6 +189,21 @@ class SafetyConfig:
     always_confirm: list[str] = field(default_factory=list)
     blocked: list[str] = field(default_factory=list)
     danger_fast: bool = False
+    sandbox: str = "off"  # "off" | "auto" | "bwrap" | "seatbelt"
+    sandbox_writable_paths: list[str] = field(default_factory=list)
+    sandbox_allow_network: bool = False
+    sandbox_strict: bool = False
+
+    def sandbox_config(self):
+        """Return a :class:`natshell.safety.sandbox.SandboxConfig` view."""
+        from natshell.safety.sandbox import SandboxConfig
+
+        return SandboxConfig(
+            backend=self.sandbox,
+            writable_paths=list(self.sandbox_writable_paths),
+            allow_network=self.sandbox_allow_network,
+            strict=self.sandbox_strict,
+        )
 
 
 @dataclass
@@ -245,6 +263,7 @@ class EngineConfig:
 @dataclass
 class McpConfig:
     safety_mode: str = "strict"  # "strict" (confirm->error) or "permissive" (confirm->auto-approve)
+    servers: list = field(default_factory=list)  # list[McpServerConfig]
 
 
 @dataclass
@@ -308,6 +327,13 @@ class NatShellConfig:
     profiles: dict[str, ProfileConfig] = field(default_factory=dict)
     compaction: CompactionConfig = field(default_factory=CompactionConfig)
     autotune: AutotuneConfig = field(default_factory=AutotuneConfig)
+    hooks: object = field(default_factory=lambda: _default_hooks_config())
+
+
+def _default_hooks_config():
+    from natshell.agent.hooks import HooksConfig
+
+    return HooksConfig()
 
 
 # ── Valid config keys (section → {key: type_string}) ─────────────────────
@@ -323,6 +349,8 @@ VALID_CONFIG_KEYS: dict[str, dict[str, str]] = {
         "main_gpu": "int",
         "prompt_cache": "bool",
         "prompt_cache_mb": "int",
+        "backend": "str",
+        "llama_server_bin": "str",
     },
     "remote": {
         "url": "str",
@@ -345,6 +373,9 @@ VALID_CONFIG_KEYS: dict[str, dict[str, str]] = {
     "safety": {
         "mode": "str",
         "danger_fast": "bool",
+        "sandbox": "str",
+        "sandbox_allow_network": "bool",
+        "sandbox_strict": "bool",
     },
     "ui": {
         "theme": "str",
@@ -393,8 +424,12 @@ VALID_CONFIG_KEYS: dict[str, dict[str, str]] = {
 }
 
 CONFIG_ENUMS: dict[str, dict[str, list[str]]] = {
+    "model": {
+        "backend": ["auto", "llama-cpp-python", "llama-server"],
+    },
     "safety": {
         "mode": ["confirm", "warn", "danger"],
+        "sandbox": ["off", "auto", "bwrap", "seatbelt"],
     },
     "engine": {
         "preferred": ["auto", "local", "remote"],
@@ -543,8 +578,67 @@ def _merge_toml(config: NatShellConfig, path: Path) -> None:
             if section_obj is None:
                 continue
             for key, value in data[section_name].items():
+                # Skip nested tables handled explicitly below
+                if section_name == "mcp" and key == "servers":
+                    continue
+                if section_name == "safety" and key == "sandbox" and isinstance(value, dict):
+                    if "backend" in value:
+                        config.safety.sandbox = str(value["backend"])
+                    if "writable_paths" in value and isinstance(value["writable_paths"], list):
+                        config.safety.sandbox_writable_paths = [
+                            str(p) for p in value["writable_paths"]
+                        ]
+                    if "allow_network" in value:
+                        config.safety.sandbox_allow_network = bool(value["allow_network"])
+                    if "strict" in value:
+                        config.safety.sandbox_strict = bool(value["strict"])
+                    continue
                 if hasattr(section_obj, key):
                     setattr(section_obj, key, value)
+
+    # Parse [mcp.servers.<name>] client definitions
+    mcp_data = data.get("mcp")
+    if isinstance(mcp_data, dict) and isinstance(mcp_data.get("servers"), dict):
+        from natshell.mcp_client import McpServerConfig
+
+        servers_by_name = {s.name: s for s in config.mcp.servers}
+        for srv_name, srv_cfg in mcp_data["servers"].items():
+            if not isinstance(srv_cfg, dict) or not srv_cfg.get("command"):
+                continue
+            servers_by_name[srv_name] = McpServerConfig(
+                name=str(srv_name),
+                command=str(srv_cfg["command"]),
+                args=[str(a) for a in srv_cfg.get("args", [])],
+                env={str(k): str(v) for k, v in (srv_cfg.get("env") or {}).items()},
+                enabled=bool(srv_cfg.get("enabled", True)),
+                lazy=bool(srv_cfg.get("lazy", False)),
+                requires_confirmation=bool(srv_cfg.get("requires_confirmation", True)),
+                timeout=int(srv_cfg.get("timeout", 30)),
+            )
+        config.mcp.servers = list(servers_by_name.values())
+
+    # Parse [[hooks.<event>]] lifecycle hook definitions
+    hooks_data = data.get("hooks")
+    if isinstance(hooks_data, dict):
+        from natshell.agent.hooks import HookRule, HooksConfig
+
+        if not isinstance(config.hooks, HooksConfig):
+            config.hooks = HooksConfig()
+        for event_name in ("pre_tool_use", "post_tool_use", "stop", "session_start"):
+            raw_list = hooks_data.get(event_name)
+            if not isinstance(raw_list, list):
+                continue
+            rules: list[HookRule] = []
+            for entry in raw_list:
+                if isinstance(entry, dict) and entry.get("command"):
+                    rules.append(
+                        HookRule(
+                            command=str(entry["command"]),
+                            matcher=str(entry.get("matcher", "")),
+                            timeout=int(entry.get("timeout", 15)),
+                        )
+                    )
+            setattr(config.hooks, event_name, rules)
 
     if "profiles" in data:
         for name, profile_data in data["profiles"].items():

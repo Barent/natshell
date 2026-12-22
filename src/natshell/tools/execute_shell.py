@@ -18,10 +18,29 @@ import subprocess
 from typing import Any, Callable
 
 from natshell.platform import is_windows
+from natshell.safety.sandbox import SandboxConfig, wrap_command
 from natshell.tools import sudo
 from natshell.tools.registry import ToolDefinition, ToolResult
 
 logger = logging.getLogger(__name__)
+
+# Optional module-level sandbox config (overridden by active ToolContext)
+_sandbox_config: SandboxConfig | None = None
+
+
+def configure_sandbox(config: SandboxConfig | None) -> None:
+    """Set the default OS sandbox configuration for shell execution."""
+    global _sandbox_config
+    _sandbox_config = config
+
+
+def _effective_sandbox() -> SandboxConfig | None:
+    from natshell.tools.context import get_tool_context
+
+    ctx = get_tool_context()
+    if ctx is not None and ctx.sandbox_config is not None:
+        return ctx.sandbox_config
+    return _sandbox_config
 
 # Maximum characters of output to return to the model (mutable — scaled by agent loop)
 _max_output_chars = 4000
@@ -240,15 +259,27 @@ def _effective_timeout(command: str, timeout: int) -> int:
 
 def _truncate_output(text: str) -> tuple[str, bool]:
     """Truncate output to fit in context window, preserving head and tail."""
-    if len(text) <= _max_output_chars:
+    from natshell.tools.context import get_tool_context
+
+    ctx = get_tool_context()
+    if ctx is not None:
+        max_chars = max(_MIN_OUTPUT_CHARS, ctx.limits.max_output_chars)
+        head_chars = max_chars // 2
+        tail_chars = max(1, int(max_chars * 0.375))
+    else:
+        max_chars = _max_output_chars
+        head_chars = _head_chars
+        tail_chars = _tail_chars
+
+    if len(text) <= max_chars:
         return text, False
 
     lines = text.splitlines()
-    head = text[:_head_chars]
+    head = text[:head_chars]
     # Guard the slice directly as well as at the limit-setting sites:
     # text[-0:] is the whole string, which would make "truncation" return
     # more than the untruncated output rather than less.
-    tail = text[-_tail_chars:] if _tail_chars > 0 else ""
+    tail = text[-tail_chars:] if tail_chars > 0 else ""
 
     # Count omitted lines for the message
     head_lines = head.count("\n")
@@ -309,6 +340,11 @@ async def execute_shell(
             ]
         else:
             shell_cmd = ["bash", "-c", command]
+            shell_cmd, sandbox_err = wrap_command(
+                shell_cmd, os.getcwd(), _effective_sandbox()
+            )
+            if sandbox_err is not None:
+                return ToolResult(output="", error=sandbox_err, exit_code=1)
 
         # Run in thread to avoid blocking the async event loop
         result = await asyncio.to_thread(
@@ -407,6 +443,11 @@ async def stream_execute_shell(
         ]
     else:
         shell_cmd = ["bash", "-c", command]
+        shell_cmd, sandbox_err = wrap_command(
+            shell_cmd, os.getcwd(), _effective_sandbox()
+        )
+        if sandbox_err is not None:
+            return ToolResult(output="", error=sandbox_err, exit_code=1)
 
     stdin_arg: Any
     if stdin_data is not None:

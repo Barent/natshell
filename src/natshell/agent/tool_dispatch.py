@@ -51,7 +51,13 @@ from natshell.agent.repetition_guard import RepetitionGuard
 from natshell.agent.sudo_retry import run as sudo_retry_run
 from natshell.inference.engine import ToolCall
 from natshell.safety.classifier import Risk, SafetyClassifier
-from natshell.tools.execute_shell import needs_sudo_password
+from natshell.safety.sandbox import (
+    is_sandbox_active,
+    is_sandbox_permission_error,
+    unsandboxed,
+)
+from natshell.tools.context import get_tool_context
+from natshell.tools.execute_shell import _has_sudo_invocation, needs_sudo_password
 from natshell.tools.registry import ToolRegistry, ToolResult
 
 logger = logging.getLogger(__name__)
@@ -152,6 +158,8 @@ async def dispatch_tool_call(
     max_steps: int = 15,
     append_exchange: Callable[[ToolCall, str], None],
     stream_output: bool = False,
+    on_event: Callable[[AgentEvent], None] | None = None,
+    hook_runner: Any = None,
 ) -> DispatchOutcome:
     """Run exactly one tool call through classify → confirm → execute → observe.
 
@@ -162,13 +170,18 @@ async def dispatch_tool_call(
     ``stream_output`` (R2-4): when True *and* the tool has a streaming
     handler registered on the registry (only ``execute_shell`` does), the
     tool runs through its streaming executor and each stdout chunk is
-    surface as a TOOL_OUTPUT event, in arrival order, between the EXECUTING
-    and TOOL_RESULT events.  When False — or the tool isn't streaming-capable
-    — the historical blocking ``tools.execute`` path is taken, and no
-    TOOL_OUTPUT events are emitted.  That keeps the pre-R2-4 event sequence
-    byte-identical for every caller that doesn't opt in.
+    surfaced as a TOOL_OUTPUT event, in arrival order, between the EXECUTING
+    and TOOL_RESULT events.  When ``on_event`` is provided, events are pushed
+    to it immediately as they occur (enabling true live streaming to the TUI)
+    instead of waiting for the tool to finish.
     """
     events: list[AgentEvent] = []
+
+    def _emit(ev: AgentEvent) -> None:
+        if on_event is not None:
+            on_event(ev)
+        else:
+            events.append(ev)
 
     # Bind the arguments to their parameter names *before* classifying, so
     # the classifier judges the call that will actually run.  execute()
@@ -188,7 +201,7 @@ async def dispatch_tool_call(
     logger.debug("Tool %s classified as %s", tool_call.name, risk.name)
 
     if risk == Risk.BLOCKED:
-        events.append(AgentEvent(type=EventType.BLOCKED, tool_call=tool_call))
+        _emit(AgentEvent(type=EventType.BLOCKED, tool_call=tool_call))
         append_exchange(
             tool_call,
             "BLOCKED: This command was blocked by the safety classifier. "
@@ -197,7 +210,7 @@ async def dispatch_tool_call(
         return DispatchOutcome(events=events)
 
     if risk == Risk.CONFIRM and confirm_callback:
-        events.append(
+        _emit(
             AgentEvent(type=EventType.CONFIRM_NEEDED, tool_call=tool_call)
         )
         confirmed = await confirm_callback(tool_call)
@@ -208,35 +221,107 @@ async def dispatch_tool_call(
             )
             return DispatchOutcome(events=events)
 
-    # Restart thinking animation before execution
-    events.append(AgentEvent(type=EventType.THINKING))
-    # Execute the tool
-    events.append(AgentEvent(type=EventType.EXECUTING, tool_call=tool_call))
-
-    tool_result: ToolResult | None = None
-    _streamer = getattr(tools, "execute_streaming", None)
-    if stream_output and _streamer is not None:
-
-        def _chunk(text: str) -> None:
-            """Surface one live stdout chunk as a TOOL_OUTPUT event.
-
-            The dispatcher is a synchronous collector from the streaming
-            executor's point of view, so we append in arrival order — the
-            loop's eventual ``for ev in outcome.events: yield ev`` preserves
-            that ordering exactly, interleaved between EXECUTING and
-            TOOL_RESULT.
-            """
-            events.append(
-                AgentEvent(type=EventType.TOOL_OUTPUT, tool_call=tool_call, data=text)
+    # Pre-tool lifecycle hooks (can block execution with exit 2 or JSON decision)
+    pre_hook_context = ""
+    if hook_runner is not None:
+        pre_res = await hook_runner.run_pre_tool(tool_call.name, tool_call.arguments)
+        if pre_res.blocked:
+            _emit(AgentEvent(type=EventType.BLOCKED, tool_call=tool_call))
+            append_exchange(
+                tool_call,
+                f"BLOCKED by hook: {pre_res.reason}",
             )
+            return DispatchOutcome(events=events)
+        pre_hook_context = pre_res.additional_context
 
-        streamed = await _streamer(
-            tool_call.name, tool_call.arguments, on_chunk=_chunk
+    # OS sandbox escape hatch for sudo: bwrap sets PR_SET_NO_NEW_PRIVS which
+    # prevents setuid elevation, so sudo inside an active sandbox must request
+    # explicit unsandboxed approval (or block if no confirm_callback exists).
+    ctx = get_tool_context()
+    sandbox_cfg = ctx.sandbox_config if ctx is not None else None
+    sandbox_active = is_sandbox_active(sandbox_cfg)
+    run_unsandboxed = False
+
+    if (
+        tool_call.name == "execute_shell"
+        and sandbox_active
+        and _has_sudo_invocation(str(tool_call.arguments.get("command", "")))
+    ):
+        if confirm_callback is None:
+            _emit(AgentEvent(type=EventType.BLOCKED, tool_call=tool_call))
+            append_exchange(
+                tool_call,
+                "BLOCKED: Command uses sudo inside an active OS sandbox and "
+                "cannot elevate without user confirmation.",
+            )
+            return DispatchOutcome(events=events)
+        cmd_str = str(tool_call.arguments.get("command", ""))
+        escape_call = ToolCall(
+            id=tool_call.id,
+            name=tool_call.name,
+            arguments={**tool_call.arguments, "command": f"[UNSANDBOXED] {cmd_str}"},
         )
-        if streamed is not None:
-            tool_result = streamed
-    if tool_result is None:
-        tool_result = await tools.execute(tool_call.name, tool_call.arguments)
+        _emit(AgentEvent(type=EventType.CONFIRM_NEEDED, tool_call=escape_call))
+        if not await confirm_callback(escape_call):
+            append_exchange(
+                tool_call,
+                "DECLINED: The user declined to run this sudo command outside the sandbox.",
+            )
+            return DispatchOutcome(events=events)
+        run_unsandboxed = True
+
+    # Restart thinking animation before execution
+    _emit(AgentEvent(type=EventType.THINKING))
+    # Execute the tool
+    _emit(AgentEvent(type=EventType.EXECUTING, tool_call=tool_call))
+
+    async def _run_tool() -> ToolResult:
+        res: ToolResult | None = None
+        _streamer = getattr(tools, "execute_streaming", None)
+        if stream_output and _streamer is not None:
+
+            def _chunk(text: str) -> None:
+                """Surface one live stdout chunk as a TOOL_OUTPUT event."""
+                _emit(
+                    AgentEvent(type=EventType.TOOL_OUTPUT, tool_call=tool_call, data=text)
+                )
+
+            streamed = await _streamer(
+                tool_call.name, tool_call.arguments, on_chunk=_chunk
+            )
+            if streamed is not None:
+                res = streamed
+        if res is None:
+            res = await tools.execute(tool_call.name, tool_call.arguments)
+        return res
+
+    if run_unsandboxed:
+        with unsandboxed():
+            tool_result = await _run_tool()
+    else:
+        tool_result = await _run_tool()
+
+    # Post-execution sandbox escape hatch: if a sandboxed shell command failed
+    # due to sandbox restrictions (read-only fs, network blocked, etc.), offer
+    # a single explicitly-confirmed unsandboxed retry.
+    if (
+        tool_call.name == "execute_shell"
+        and sandbox_active
+        and not run_unsandboxed
+        and confirm_callback is not None
+        and is_sandbox_permission_error(tool_result.exit_code, tool_result.error or "")
+    ):
+        cmd_str = str(tool_call.arguments.get("command", ""))
+        retry_call = ToolCall(
+            id=tool_call.id,
+            name=tool_call.name,
+            arguments={**tool_call.arguments, "command": f"[RETRY UNSANDBOXED] {cmd_str}"},
+        )
+        _emit(AgentEvent(type=EventType.CONFIRM_NEEDED, tool_call=retry_call))
+        if await confirm_callback(retry_call):
+            _emit(AgentEvent(type=EventType.THINKING))
+            with unsandboxed():
+                tool_result = await _run_tool()
     logger.debug(
         "Tool %s → exit_code=%s, output_len=%d",
         tool_call.name,
@@ -259,7 +344,7 @@ async def dispatch_tool_call(
             safety=safety,
             password_callback=password_callback,
             confirm_callback=confirm_callback,
-            on_event=events.append,
+            on_event=_emit,
         )
         if outcome.status == "retried" and outcome.tool_result is not None:
             tool_result = outcome.tool_result
@@ -293,7 +378,7 @@ async def dispatch_tool_call(
     # Yield the tool result event.  (This matches the original order:
     # TOOL_RESULT fires *before* the guard checks so the TUI sees the raw
     # result either way.)
-    events.append(
+    _emit(
         AgentEvent(
             type=EventType.TOOL_RESULT,
             tool_call=tool_call,
@@ -313,6 +398,20 @@ async def dispatch_tool_call(
     result_content = (
         tool_result.to_message_content() + observation.suffix
     )
+    if pre_hook_context:
+        result_content += f"\n\n[Pre-tool hook]\n{pre_hook_context}"
+
+    # Post-tool lifecycle hooks (e.g. auto-lint / format feedback)
+    if hook_runner is not None:
+        post_res = await hook_runner.run_post_tool(
+            tool_call.name,
+            tool_call.arguments,
+            tool_result.exit_code,
+            tool_result.output or "",
+            tool_result.error or "",
+        )
+        if post_res.additional_context:
+            result_content += f"\n\n[Post-tool hook]\n{post_res.additional_context}"
 
     # Step budget awareness (pure suffix; thresholds & wording unit-tested
     # against step_budget_hint).
@@ -342,6 +441,8 @@ async def dispatch_tool_batch(
     max_steps: int = 15,
     append_exchange: Callable[[ToolCall, str], None],
     stream_output: bool = False,
+    on_event: Callable[[AgentEvent], None] | None = None,
+    hook_runner: Any = None,
 ) -> DispatchOutcome:
     """Dispatch a batch of tool calls (R2-2).
 
@@ -387,6 +488,8 @@ async def dispatch_tool_batch(
             max_steps=max_steps,
             append_exchange=append_exchange,
             stream_output=stream_output,
+            on_event=on_event,
+            hook_runner=hook_runner,
         )
         return only
 
@@ -405,7 +508,12 @@ async def dispatch_tool_batch(
         else:
             segments.append([tc])
 
-    async def _dispatch_one(tc: ToolCall) -> DispatchOutcome:
+    async def _dispatch_one(
+        tc: ToolCall,
+        *,
+        exchange_cb: Callable[[ToolCall, str], None] = append_exchange,
+        event_cb: Callable[[AgentEvent], None] | None = on_event,
+    ) -> DispatchOutcome:
         return await dispatch_tool_call(
             tc,
             tools=tools,
@@ -415,8 +523,10 @@ async def dispatch_tool_batch(
             password_callback=password_callback,
             steps_used=steps_used,
             max_steps=max_steps,
-            append_exchange=append_exchange,
+            append_exchange=exchange_cb,
             stream_output=stream_output,
+            on_event=event_cb,
+            hook_runner=hook_runner,
         )
 
     outcomes: list[DispatchOutcome] = []
@@ -436,21 +546,38 @@ async def dispatch_tool_batch(
             and all(tc.name in PARALLEL_SAFE_TOOLS for tc in segment)
         ):
             # R2-2 fast path: pure read-only calls execute concurrently.
-            # Events and exchange appends are buffered per-call by
-            # dispatch_tool_call (so no interleaving hazard) and concatenated
-            # in segment order, matching the serial result.
+            # Buffer both events and exchanges per-call, then flush them in
+            # deterministic batch order once the group finishes.
+            per_call_exchanges: list[list[tuple[ToolCall, str]]] = [
+                [] for _ in segment
+            ]
+
+            def _make_exchange_cb(slot: list[tuple[ToolCall, str]]):
+                def _cb(tc: ToolCall, content: str) -> None:
+                    slot.append((tc, content))
+                return _cb
+
             outcome_group = await asyncio.gather(*(
-                _dispatch_one(tc) for tc in segment
+                _dispatch_one(
+                    tc,
+                    exchange_cb=_make_exchange_cb(per_call_exchanges[i]),
+                    event_cb=None,  # buffer events per call to preserve batch order
+                )
+                for i, tc in enumerate(segment)
             ))
-            for out in outcome_group:
+            for i, out in enumerate(outcome_group):
+                for tc_item, content_item in per_call_exchanges[i]:
+                    append_exchange(tc_item, content_item)
+                if on_event is not None:
+                    for ev in out.events:
+                        on_event(ev)
+                    out.events = []
                 outcomes.append(out)
                 if out.stop:
                     stopped = True
         else:
             # Serial path: mutating calls keep the historical one-at-a-time
-            # dispatch.  A CONFIRM gate inside a gather would also be fine
-            # but the historical event order is easiest to reason about
-            # when the confirm dialog awaits are strictly sequential.
+            # dispatch and stream events live when on_event is provided.
             out = await _dispatch_one(segment[0])
             outcomes.append(out)
             if out.stop:

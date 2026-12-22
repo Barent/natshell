@@ -14,8 +14,13 @@ _tracker_state: dict[str, str] = {}
 class FileReadTracker:
     """Tracks whether files have been fully read before allowing edits.
 
-    Uses a module-level dict so all tools share the same state within a session.
+    Each instance owns its own state dict so per-session ``ToolContext``
+    instances stay isolated across concurrent loops.  The module-level
+    singleton wraps ``_tracker_state`` for backward compatibility.
     """
+
+    def __init__(self, state: dict[str, str] | None = None) -> None:
+        self._state: dict[str, str] = state if state is not None else {}
 
     def record_read(self, path: str, truncated: bool) -> None:
         """Record a first read (offset=1) of a file.
@@ -26,10 +31,10 @@ class FileReadTracker:
         key = self._resolve(path)
         if truncated:
             # Don't downgrade a full read back to partial
-            if _tracker_state.get(key) != _FULL:
-                _tracker_state[key] = _PARTIAL
+            if self._state.get(key) != _FULL:
+                self._state[key] = _PARTIAL
         else:
-            _tracker_state[key] = _FULL
+            self._state[key] = _FULL
 
     def record_continuation(self, path: str, truncated: bool) -> None:
         """Record a continuation read (offset>1) of a file.
@@ -38,7 +43,7 @@ class FileReadTracker:
         """
         key = self._resolve(path)
         if not truncated:
-            _tracker_state[key] = _FULL
+            self._state[key] = _FULL
         # If still truncated, leave state as-is (partial stays partial)
 
     def can_edit(self, path: str) -> tuple[bool, str]:
@@ -48,7 +53,7 @@ class FileReadTracker:
         Files never read are allowed (agent may know content from other means).
         """
         key = self._resolve(path)
-        state = _tracker_state.get(key)
+        state = self._state.get(key)
         if state == _PARTIAL:
             return (
                 False,
@@ -61,11 +66,11 @@ class FileReadTracker:
     def invalidate(self, path: str) -> None:
         """Remove tracking for a file after it has been written/edited."""
         key = self._resolve(path)
-        _tracker_state.pop(key, None)
+        self._state.pop(key, None)
 
     def clear(self) -> None:
         """Reset all tracking state."""
-        _tracker_state.clear()
+        self._state.clear()
 
     @staticmethod
     def _resolve(path: str) -> str:
@@ -73,15 +78,25 @@ class FileReadTracker:
         return str(Path(path).expanduser().resolve())
 
 
-# Module-level singleton
-_instance = FileReadTracker()
+# Module-level singleton (backed by _tracker_state for backward compatibility)
+_instance = FileReadTracker(state=_tracker_state)
 
 
 def get_tracker() -> FileReadTracker:
-    """Return the module-level FileReadTracker singleton."""
+    """Return the active ToolContext's FileReadTracker, or the module singleton."""
+    from natshell.tools.context import get_tool_context
+
+    ctx = get_tool_context()
+    if ctx is not None:
+        return ctx.file_tracker
     return _instance
 
 
 def reset_tracker() -> None:
-    """Reset all tracking state (used by agent loop on /clear and by tests)."""
+    """Reset tracking state (active ToolContext if bound, plus module singleton)."""
+    from natshell.tools.context import get_tool_context
+
+    ctx = get_tool_context()
+    if ctx is not None:
+        ctx.file_tracker.clear()
     _instance.clear()
